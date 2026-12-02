@@ -134,17 +134,28 @@ Level-based compaction cascades tables and retains tombstones at deeper levels.
 
 Snapshots and snapshot iterators provide consistent reads during compaction.
 
-## Planned
-
-### level-compaction-budget — planned
+### level-compaction-budget — complete
 
 User-visible outcome: background level compaction yields between bounded slices.
 
 Bounded deliverable: apply persisted work budgets to `compact_levels`.
 
-Acceptance: restart preserves level placement, values, and tombstones.
+Acceptance criteria:
+
+- A positive `level_compaction_work_budget` bounds merged keys per slice.
+- The manifest stores source tables, overlap tables, and the resume key.
+- `level_compaction_pending?` survives a database restart.
+- Restart between slices preserves values, tombstones, and level placement.
+- Final output matches uninterrupted `compact_levels`.
 
 Verification command: `crystal spec spec/level_compaction_budget_spec.cr`.
+
+Evidence in this release:
+
+- Local `crystal spec spec/level_compaction_budget_spec.cr` passed on Windows.
+- Full suite `crystal spec` passed with 218 examples on Windows.
+
+## Planned
 
 ### wire-index-build — planned
 
@@ -159,3 +170,31 @@ Acceptance criteria:
 - Restart and concurrent-write behavior match the CLI and library paths.
 
 Verification command: `crystal spec spec/wire_index_build_spec.cr`.
+
+### level-compaction-cli — planned
+
+User-visible outcome: operators can resume budgeted level compaction from the CLI.
+
+Bounded deliverable: `compact-levels` command that runs one slice and prints pending state.
+
+Acceptance criteria:
+
+- The command prints whether level compaction work remains.
+- Restart behavior matches `level_compaction_pending?` and `compact_levels`.
+- Exit code 2 reports unfinished work. Exit code 0 reports no pending level compaction.
+
+Verification command: `crystal spec spec/level_compaction_cli_spec.cr`.
+
+### multi-output-table-slices — planned
+
+User-visible outcome: one compaction slice can emit multiple output tables when a slice exceeds the table entry limit.
+
+Bounded deliverable: split oversized slice output across several tables without changing merged data.
+
+Acceptance criteria:
+
+- A slice that exceeds `MAX_TABLE_ENTRIES` writes more than one output table.
+- Resume keys and manifest markers stay consistent across restart.
+- Finished compaction matches a single-table slice for the same inputs.
+
+Verification command: `crystal spec spec/multi_output_slice_spec.cr`.

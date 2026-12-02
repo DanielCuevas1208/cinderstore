@@ -133,6 +133,34 @@ module Cinderstore
       puts "   compaction bytes in -> out:    #{after_level_compaction.compaction_input_bytes} -> #{after_level_compaction.compaction_output_bytes}"
       puts "   table write amplification:     #{after_level_compaction.write_amplification}x"
       puts "   all #{level_db.scan.size} rows still readable"
+      level_budget_path = File.join(Dir.tempdir, "cinderstore-level-budget-demo")
+      FileUtils.rm_rf(level_budget_path) if File.exists?(level_budget_path)
+      level_budget_config = DB::Config.new
+      level_budget_config.sync_writes = false
+      level_budget_config.compact_on_flush = false
+      level_budget_config.checksums = @checksums
+      level_budget_config.memtable_limit = 2_000
+      level_budget_config.l0_compact_threshold = 2
+      level_budget_config.level_compaction_work_budget = 2
+      level_budget_db = DB.new(level_budget_path, level_budget_config)
+      level_budget_db.put("la", "1")
+      level_budget_db.put("lb", "2")
+      level_budget_db.flush
+      level_budget_db.put("lc", "3")
+      level_budget_db.put("ld", "4")
+      level_budget_db.flush
+      level_budget_slices = 1
+      level_budget_db.compact_levels
+      level_budget_db.close
+      loop do
+        level_budget_db = DB.new(level_budget_path, level_budget_config)
+        break unless level_budget_db.level_compaction_pending?
+        level_budget_db.compact_levels
+        level_budget_slices += 1
+        level_budget_db.close
+      end
+      puts "   level budget slices: #{level_budget_slices}, rows: #{level_budget_db.scan.size}"
+      level_budget_db.close
       level_db.close
       puts ""
 

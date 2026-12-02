@@ -44,6 +44,9 @@ module Cinderstore
       # Maximum number of merged keys processed by one resumable full
       # compaction slice. Zero disables the budget.
       property compaction_work_budget : Int32 = 0
+      # Maximum number of merged keys processed by one resumable level
+      # compaction slice. Zero disables the budget.
+      property level_compaction_work_budget : Int32 = 0
       # Maximum number of primary rows processed by one index build slice.
       property index_build_batch_size : Int32 = 256
     end
@@ -305,6 +308,7 @@ module Cinderstore
     @compaction_output_entries : Int64 = 0_i64
     @compaction_output_bytes : Int64 = 0_i64
     @compaction_job : Manifest::CompactionInfo? = nil
+    @level_compaction_job : Manifest::LevelCompactionInfo? = nil
     @commit_group : CommitGroup? = nil
     @indexers : Hash(String, Proc(String, String, Array(String)))
     @index_build_lock = Mutex.new
@@ -748,6 +752,12 @@ module Cinderstore
       @lock.synchronize { !@compaction_job.nil? }
     end
 
+    # Returns true while a budgeted level compaction has unfinished slices.
+    # The marker survives a database restart.
+    def level_compaction_pending? : Bool
+      @lock.synchronize { !@level_compaction_job.nil? }
+    end
+
     # Runs level-by-level compaction until every level is within its target.
     #
     # Level 0 merges into level 1 when it holds enough tables. Deeper levels
@@ -755,12 +765,20 @@ module Cinderstore
     # true when any table moved. The automatic background task uses this.
     def compact_levels : Bool
       @flush_lock.synchronize do
-        pending = @lock.synchronize do
+        pending_full = @lock.synchronize do
           return false if @closed
           !@compaction_job.nil?
         end
-        if pending
+        if pending_full
           do_compact
+          return true
+        end
+        pending_level = @lock.synchronize do
+          return false if @closed
+          !@level_compaction_job.nil?
+        end
+        if pending_level
+          do_level_compact_slice
           return true
         end
         moved = false
@@ -770,6 +788,11 @@ module Cinderstore
             level_needing_compaction
           end
           break unless level
+          if @config.level_compaction_work_budget > 0
+            begin_level_compaction(level)
+            do_level_compact_slice
+            return true
+          end
           moved = true
           compact_level_into(level)
         end
@@ -1274,6 +1297,7 @@ module Cinderstore
       @seq = manifest.seq
       @next_id = manifest.next_id
       @compaction_job = manifest.compaction
+      @level_compaction_job = manifest.level_compaction
       load_indexers(manifest)
       load_tables(manifest)
       clean_orphans
@@ -1309,6 +1333,9 @@ module Cinderstore
     private def clean_orphans : Nil
       known = @levels.flatten.map(&.id)
       if job = @manifest.try(&.compaction)
+        known.concat(job.output_ids)
+      end
+      if job = @manifest.try(&.level_compaction)
         known.concat(job.output_ids)
       end
       Dir.children(@path).each do |name|
@@ -1548,7 +1575,8 @@ module Cinderstore
         return
       end
 
-      entries, last_key, finished = merge_compaction_slice(current_inputs, current_job.last_key, work_budget)
+      entries, last_key, finished = merge_compaction_slice(current_inputs, current_job.last_key, work_budget,
+        drop_tombstones: true)
       output : TableMeta? = nil
       unless entries.empty?
         table_id = allocate_compaction_table_id
@@ -1579,7 +1607,7 @@ module Cinderstore
 
     # Produces one ordered output slice and returns its resume key.
     private def merge_compaction_slice(tables : Array(TableRef), last_key : String,
-                                       work_budget : Int32) : Tuple(Array(Entry), String, Bool)
+                                       work_budget : Int32, *, drop_tombstones : Bool) : Tuple(Array(Entry), String, Bool)
       readers = @lock.synchronize { tables.map { |ref| ref.reader(@block_cache) } }
       sources = [] of Store::Iter
       readers.each { |reader| sources << TableIter.new(reader) }
@@ -1593,12 +1621,142 @@ module Cinderstore
         next if !last_key.empty? && entry.key <= last_key
         processed += 1
         resume_key = entry.key
-        entries << entry if entry.alive
+        keep = drop_tombstones ? entry.alive : true
+        entries << entry if keep
         if work_budget > 0 && processed >= work_budget
           return {entries, resume_key, false}
         end
       end
       {entries, resume_key, true}
+    end
+
+    # Opens a durable marker for one level merge when a budget is active.
+    private def begin_level_compaction(level : Int32) : Nil
+      target = level + 1
+      @lock.synchronize do
+        return if @closed
+        raise CorruptDataError.new("level compaction already in progress") if @level_compaction_job
+        while @levels.size <= target
+          @levels << [] of TableRef
+        end
+        source = @levels[level]
+        return if source.empty?
+        source_tables = source.dup
+        first = source.map(&.first).min
+        last = source.map(&.last).max
+        overlap = @levels[target].select { |ref| ref.last >= first && ref.first <= last }
+        drop_tombstones = no_data_below?(target)
+        job = Manifest::LevelCompactionInfo.new(
+          level,
+          target,
+          source_tables.map(&.id),
+          overlap.map(&.id),
+          drop_tombstones,
+        )
+        @level_compaction_job = job
+        @manifest.not_nil!.level_compaction = job
+        save_manifest
+      end
+    end
+
+    # Runs one resumable level compaction slice.
+    private def do_level_compact_slice : Nil
+      job : Manifest::LevelCompactionInfo? = nil
+      inputs : Array(TableRef)? = nil
+      work_budget = @config.level_compaction_work_budget
+      @lock.synchronize do
+        return if @closed
+        job = @level_compaction_job
+        return unless job
+        inputs = level_compaction_inputs(job)
+      end
+
+      current_job = job.not_nil!
+      current_inputs = inputs.not_nil!
+      if current_job.finished
+        finalize = nil
+        finalize_inputs = nil
+        @lock.synchronize do
+          current = @level_compaction_job
+          if current
+            finalize = current
+            finalize_inputs = level_compaction_inputs(current)
+          end
+        end
+        finalize_level_compaction(finalize.not_nil!, finalize_inputs.not_nil!) if finalize
+        return
+      end
+
+      entries, last_key, finished = merge_compaction_slice(
+        current_inputs,
+        current_job.last_key,
+        work_budget,
+        drop_tombstones: current_job.drop_tombstones,
+      )
+      output : TableMeta? = nil
+      unless entries.empty?
+        table_id = allocate_compaction_table_id
+        output = write_entries_to_table(table_id, entries)
+      end
+
+      finalize = nil
+      finalize_inputs = nil
+      @lock.synchronize do
+        current = @level_compaction_job
+        raise CorruptDataError.new("level compaction marker changed during compaction") unless current
+        current.output_ids << output.not_nil!.id if output
+        current.last_key = last_key
+        current.finished = finished
+        save_manifest
+        if current.finished
+          finalize = current
+          finalize_inputs = level_compaction_inputs(current)
+        end
+      end
+      finalize_level_compaction(finalize.not_nil!, finalize_inputs.not_nil!) if finalize
+    end
+
+    # Returns table refs named by a durable level compaction marker.
+    private def level_compaction_inputs(job : Manifest::LevelCompactionInfo) : Array(TableRef)
+      refs = @levels.flatten
+      job.input_ids.map do |id|
+        ref = refs.find { |candidate| candidate.id == id }
+        raise CorruptDataError.new("level compaction input table is missing: #{id}") unless ref
+        ref
+      end
+    end
+
+    # Swaps completed level compaction output into the live level set.
+    private def finalize_level_compaction(job : Manifest::LevelCompactionInfo, inputs : Array(TableRef)) : Nil
+      outputs = job.output_ids.map do |id|
+        reader = SstableReader.new(table_path(id), id)
+        begin
+          reader.verify
+        ensure
+          reader.close
+        end
+      end
+      output_refs = outputs.map do |meta|
+        TableRef.new(meta.id, meta.first, meta.last, meta.count, table_path(meta.id), meta.index_count)
+      end
+
+      source = job.source_level
+      target = job.target_level
+      overlap_ids = job.overlap_table_ids
+
+      @lock.synchronize do
+        record_compaction(inputs, outputs)
+        kept = @levels[target].select { |ref| !overlap_ids.includes?(ref.id) }
+        @levels[target] = (kept + output_refs).sort_by!(&.first)
+        @levels[source] = @levels[source].reject { |ref| job.source_table_ids.includes?(ref.id) }
+        inputs.each do |ref|
+          ref.orphan
+          ref.release
+        end
+        @level_compaction_job = nil
+        @manifest.not_nil!.level_compaction = nil
+        save_manifest
+      end
     end
 
     # Finishes a marker whose output files are already complete. The caller
