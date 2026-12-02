@@ -17,7 +17,10 @@ Secondary indexes map derived keys to primary keys. The store keeps each
 index in sync with every write. Query an index to find the primary keys
 behind one value.
 
-This is release 0.20.0. It adds CLI commands for JSON index build progress.
+This is release 0.21.0. It adds resumable level compaction slices.
+Operators can bound one level merge and resume after a restart.
+
+Release 0.20.0 added CLI commands for JSON index build progress.
 Operators can inspect status, run one batch, and resume after a restart.
 
 Release 0.10 added prefix scans. A prefix scan returns live key/value pairs
@@ -64,6 +67,7 @@ atomic with the data. Compaction drops stale index entries.
 - Bounded index queries over the local protocol
 - Compaction telemetry with per-level bytes and write amplification
 - Budgeted full compaction slices with restart recovery
+- Budgeted level compaction slices with restart recovery
 - Resumable JSON index builds with persisted progress
 - CLI commands for index start, status, and build batches
 - Query gating until an index build is ready
@@ -116,7 +120,7 @@ creates indexes after loading data and queries them. The output is deterministic
 Byte counts change when block or checksum settings change.
 
 ```text
-== Cinderstore 0.20.0 demo ==
+== Cinderstore 0.21.0 demo ==
 
 Loaded 24 products from ...\fixtures\catalog.csv
 Database directory: ...\cinderstore-demo
@@ -171,6 +175,7 @@ Database directory: ...\cinderstore-demo
    compaction bytes in -> out:    <input bytes> -> <output bytes>
    table write amplification:     <ratio>x
    all 100 rows still readable
+   level budget slices: 3, rows: 4
    budgeted compaction resumes after restart
    restart slices: 4, rows after compaction: 5
    deleted budget-01: nil
@@ -816,6 +821,11 @@ live until the final slice swaps the output into level 1. A value of zero
 keeps the original one-pass behavior. `compact_levels` keeps its level-aware
 behavior unless it resumes an existing budgeted full compaction.
 
+Set `Config#level_compaction_work_budget` to a positive key count to bound
+one `compact_levels` merge. The manifest stores the source level, overlap
+tables, resume key, and tombstone rule. `level_compaction_pending?` reports
+unfinished work. A value of zero keeps whole-level merges.
+
 ### Wire reads
 
 Each scan command opens one database iterator. The iterator owns one snapshot.
@@ -1014,10 +1024,11 @@ Local validation for this release:
 - Index maintenance reads the previous value of each written key.
 - Index creation scans all live rows while holding the database lock.
 - Indexers must be deterministic. The same value must give the same keys.
-- `compact_levels` merges a whole level at once. A very large level makes a
-  large merge. The level targets keep that merge rare.
-- `compaction_work_budget` applies to full `compact` calls. Level-aware
-  compaction remains whole-level work.
+- `compact_levels` merges a whole level at once when
+  `level_compaction_work_budget` is zero. A very large level makes a large
+  merge.
+- `compaction_work_budget` applies to full `compact` calls.
+  `level_compaction_work_budget` applies to `compact_levels` merges.
 - `start_json_index` builds one configured batch per `build_index` call.
 - Queries reject an index until its build reports `ready`.
 - Index build CLI commands return exit code 2 while work remains.

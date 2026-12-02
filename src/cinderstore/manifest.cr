@@ -67,6 +67,30 @@ module Cinderstore
       end
     end
 
+    # Durable state for a resumable level-to-level compaction.
+    class LevelCompactionInfo
+      include JSON::Serializable
+
+      property source_level : Int32 = 0
+      property target_level : Int32 = 1
+      property source_table_ids : Array(Int64) = [] of Int64
+      property overlap_table_ids : Array(Int64) = [] of Int64
+      property input_ids : Array(Int64) = [] of Int64
+      property output_ids : Array(Int64) = [] of Int64
+      property last_key : String = ""
+      property finished : Bool = false
+      property drop_tombstones : Bool = false
+
+      def initialize
+      end
+
+      def initialize(@source_level : Int32, @target_level : Int32,
+                     @source_table_ids : Array(Int64), @overlap_table_ids : Array(Int64),
+                     @drop_tombstones : Bool)
+        @input_ids = source_table_ids + overlap_table_ids
+      end
+    end
+
     include JSON::Serializable
 
     property seq : Int64 = 0_i64
@@ -74,6 +98,7 @@ module Cinderstore
     property levels : Array(Array(TableInfo)) = [[] of TableInfo]
     property indexes : Array(IndexInfo) = [] of IndexInfo
     property compaction : CompactionInfo? = nil
+    property level_compaction : LevelCompactionInfo? = nil
 
     def initialize
     end
