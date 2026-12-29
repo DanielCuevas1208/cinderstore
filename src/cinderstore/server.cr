@@ -8,6 +8,7 @@ module Cinderstore
   class Server
     # One parsed command from the wire.
     private record Command, op : String, key : String, value : String?, start : String, finish : String?, limit : Int32
+    private record Response, body : String, error_code : Int32?
 
     getter port : Int32
     getter host : String
@@ -66,7 +67,11 @@ module Cinderstore
               stream_index_query(client, command)
             else
               response = execute(command)
-              client << response << "\n"
+              if error_code = response.error_code
+                client << "ERR #{error_code} #{response.body}\n"
+              else
+                client << response.body << "\n"
+              end
               client.flush
             end
           rescue ex : Error
@@ -116,6 +121,17 @@ module Cinderstore
         raise ProtocolError.new("too many arguments") if tokens.size > 5
         limit = parse_limit(tokens[4]?)
         Command.new(op, tokens[1], nil, tokens[2]? || "", tokens[3]?, limit)
+      when "INDEXSTART"
+        tokens = line.split(" ")
+        raise ProtocolError.new("missing index") if tokens.size < 2
+        raise ProtocolError.new("missing JSON field") if tokens.size < 3
+        raise ProtocolError.new("too many arguments") if tokens.size > 3
+        Command.new(op, tokens[1], tokens[2], "", nil, -1)
+      when "INDEXSTATUS", "INDEXBUILD"
+        tokens = line.split(" ")
+        raise ProtocolError.new("missing index") if tokens.size < 2
+        raise ProtocolError.new("too many arguments") if tokens.size > 2
+        Command.new(op, tokens[1], nil, "", nil, -1)
       when "STATS", "PING", "FLUSH", "COMPACT", "SHUTDOWN"
         Command.new(op, "", nil, "", nil, -1)
       else
@@ -123,36 +139,55 @@ module Cinderstore
       end
     end
 
-    private def execute(command : Command) : String
+    private def execute(command : Command) : Response
       case command.op
       when "PUT"
         @db.put(command.key, command.value.not_nil!)
-        "OK"
+        Response.new("OK", nil)
       when "GET"
         if value = @db.get(command.key)
-          "VALUE #{value}"
+          Response.new("VALUE #{value}", nil)
         else
-          "NOT_FOUND"
+          Response.new("NOT_FOUND", nil)
         end
       when "DEL", "DELETE"
         @db.delete(command.key)
-        "OK"
+        Response.new("OK", nil)
       when "STATS"
-        "STATS #{@db.stats.to_json}"
+        Response.new("STATS #{@db.stats.to_json}", nil)
       when "PING"
-        "PONG"
+        Response.new("PONG", nil)
       when "FLUSH"
         @db.flush
-        "OK"
+        Response.new("OK", nil)
       when "COMPACT"
         @db.compact
-        "OK"
+        Response.new("OK", nil)
+      when "INDEXSTART"
+        Response.new(index_status_json(@db.start_json_index(command.key, command.value.not_nil!)), nil)
+      when "INDEXSTATUS"
+        status = @db.index_build_status(command.key)
+        raise InvalidIndexError.new("unknown index: #{command.key}") unless status
+        Response.new(index_status_json(status.not_nil!), nil)
+      when "INDEXBUILD"
+        status = @db.build_index(command.key)
+        if status.ready?
+          Response.new(index_status_json(status), nil)
+        else
+          Response.new(index_status_json(status), 2)
+        end
       when "SHUTDOWN"
         stop
-        "BYE"
+        Response.new("BYE", nil)
       else
         raise ProtocolError.new("unknown command")
       end
+    end
+
+    private def index_status_json(status : DB::IndexBuildStatus) : String
+      io = IO::Memory.new
+      status.to_json(io)
+      io.to_s
     end
 
     # Streams a primary-key scan as one ROW line per live pair, then END.

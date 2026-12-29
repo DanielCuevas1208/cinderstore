@@ -656,6 +656,9 @@ newlines. Values must not contain newlines.
 | `SCAN start finish limit` | List a range |
 | `QUERY index index_key [limit]` | Query one index key |
 | `QUERYRANGE index start finish [limit]` | Query an index range |
+| `INDEXSTART index field` | Start a resumable JSON index build |
+| `INDEXSTATUS index` | Show persisted JSON index progress |
+| `INDEXBUILD index` | Run one JSON index build batch |
 | `STATS` | Show counters |
 | `PING` | Check the server |
 | `FLUSH` | Flush the memtable |
@@ -669,8 +672,10 @@ The server returns one response line or one streamed response.
 - `NOT_FOUND` for a missing key
 - `ROW key value` for each scan result, then `END`
 - `ROW key` for each index query result, then `END`
+- `{...}` for an index build status
 - `STATS {...}` for the counters
 - `ERR message` for an error
+- `ERR 2 {...}` when `INDEXBUILD` needs another batch
 
 A `SCAN` command streams live key/value pairs in `[start, finish)`. A
 `SCANPREFIX` command streams live pairs whose keys start with `prefix`.
@@ -679,6 +684,17 @@ A missing limit returns all rows. A zero limit returns no rows.
 `QUERY` and `QUERYRANGE` stream primary keys. The server writes each row
 as the iterator produces it, then writes `END`. Their limits use the same
 rules as scan limits.
+
+`INDEXSTART` accepts an index name and a JSON field. It returns a building
+status with zero processed rows.
+
+`INDEXSTATUS` returns the persisted status for a registered JSON index.
+
+`INDEXBUILD` processes one configured batch. It returns `ERR 2` with the
+status JSON while work remains. It returns status JSON with `ready: true`
+after the final batch.
+
+Queries return `ERR index is still building: name` until the index is ready.
 
 Use a tool such as `nc` or the included example client.
 
@@ -927,6 +943,7 @@ ROADMAP.md               Milestone status and verification commands
 spec/export_spec.cr      Export and flush regression tests
 spec/compaction_budget_spec.cr  Restartable compaction tests
 spec/index_build_progress_spec.cr  Resumable index build tests
+spec/wire_index_build_spec.cr  Wire index build protocol tests
 spec/index_build_cli_spec.cr  Index build CLI tests
 spec/limits_spec.cr      Bounded iterator regression tests
 spec/                    Test suite
