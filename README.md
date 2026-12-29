@@ -2,22 +2,42 @@
 
 [![CI](https://github.com/DanielCuevas1208/cinderstore/actions/workflows/ci.yml/badge.svg)](https://github.com/DanielCuevas1208/cinderstore/actions/workflows/ci.yml)
 
-Follow a key from a write-ahead log into a sorted table and through compaction. Cinderstore is an embedded key-value store written in Crystal using only the standard library.
+Use Cinderstore for a local catalog that needs durable writes, restart recovery, and background compaction.
+
+Cinderstore is an embedded key-value store written in Crystal using only the standard library.
 
 [Detailed reference](REFERENCE.md) · [Use the library](REFERENCE.md#use-the-library) · [Architecture](REFERENCE.md#architecture) · [Configuration](REFERENCE.md#configuration)
 
-[Development plan and acceptance checks](DIRECTION.md)
+[Roadmap and acceptance checks](ROADMAP.md)
 
-## Quick start
+## Quick start: catalog lookup
 
-You need Crystal 1.21 or newer.
+Prerequisite: install Crystal 1.21 or newer.
+
+Run the local catalog walkthrough.
 
 ```console
-crystal spec
-crystal run examples/demo.cr
+crystal run examples/server_demo.cr
 ```
 
-Cinderstore has no dependencies. It does not need `shards install`.
+Expected result:
+
+```text
+PUT forge-hammer => OK
+INDEXSTART       => {"name":"by-material","state":"building",...}
+INDEXBUILD       => ERR 2 {"name":"by-material","state":"building",...}
+QUERY            => ROW forge-hammer
+SHUTDOWN         => BYE
+```
+
+Cinderstore has no runtime dependencies. Do not run `shards install`.
+
+Run the deterministic checks.
+
+```console
+crystal tool format --check
+crystal spec
+```
 
 Build the command line tool.
 
@@ -37,43 +57,56 @@ Run the demo in fast mode.
 bin/cinderstore demo --no-checksums
 ```
 
-Run the wire example.
+Run the storage walkthrough.
 
 ```console
-crystal run examples/server_demo.cr
+crystal run examples/demo.cr
 ```
 
 ## Wire demo
 
-The wire demo starts a local server, writes two values, reads them, deletes one, and streams bounded reads.
+The wire demo writes a catalog, builds a JSON index, deletes one row, and streams bounded reads.
 
 ```text
 PUT forge-hammer => OK
 PUT forge-tongs  => OK
-GET forge-hammer => VALUE steel 1.5kg
+FLUSH            => OK
+INDEXSTART       => {"name":"by-material","state":"building",...}
+INDEXBUILD       => ERR 2 {"name":"by-material","state":"building",...}
 GET missing      => NOT_FOUND
 DEL forge-tongs  => OK
-SCANPREFIX       => ROW forge-hammer steel 1.5kg
+SCANPREFIX       => ROW forge-hammer {"material":"steel","weight":"1.5kg"}
 SCANPREFIX       => END
 QUERY            => ROW forge-hammer
 QUERY            => END
 SHUTDOWN         => BYE
 ```
 
+## Resumable index build
+
+Start a JSON index over the local protocol.
+
+```console
+INDEXSTART by-kind kind
+INDEXBUILD by-kind
+INDEXSTATUS by-kind
+```
+
+`INDEXBUILD` returns `ERR 2` while work remains. `INDEXSTATUS` returns JSON progress.
+
+See the [wire protocol reference](REFERENCE.md#wire-protocol) for command syntax.
+
 ## Test status
 
-The suite runs with `crystal spec`. It covers storage, recovery, durability,
-snapshots, indexes, and the server protocol. Index build tests cover persisted
-cursors, query gating, restarts, and concurrent writes.
+The suite covers storage, recovery, durability, snapshots, indexes, and the server protocol.
 
-The CI workflow runs on GitHub Actions for Windows and Ubuntu. It checks
-formatting, runs the suite, runs both demos, and builds the binary.
+The [CI workflow](.github/workflows/ci.yml) checks formatting, tests, demos, and the production build.
 
-Local validation for this release:
+Run the production build locally.
 
-- Formatting passed with `crystal tool format --check`.
-- `crystal spec` passed on Windows with 216 examples.
-- `shards build --production` passed on Windows.
+```console
+shards build --production
+```
 
 ## Limitations
 
@@ -99,6 +132,7 @@ Local validation for this release:
 - `start_json_index` builds one configured batch per `build_index` call.
 - Queries reject an index until its build reports `ready`.
 - Index build CLI commands return exit code 2 while work remains.
+- Wire `INDEXBUILD` commands return `ERR 2` while work remains.
 - `query` returns exit code 2 when the target index is still building.
 - A large index build holds the database lock for each batch.
 - No multi-threaded runtime is required. The server uses fibers.

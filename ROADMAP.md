@@ -78,6 +78,25 @@ Evidence in this release:
 - Local `crystal spec spec/index_build_cli_spec.cr` passed on Windows after a production CLI build.
 - `query` returns exit code 2 while an index is still building.
 
+### wire-index-build — complete
+
+User-visible outcome: remote operators can start and resume JSON index builds over the socket protocol.
+
+Bounded deliverable: `INDEXSTART`, `INDEXSTATUS`, and `INDEXBUILD` wire commands with the library query gate.
+
+Acceptance criteria:
+
+- Each command returns one JSON status line or an `ERR` response.
+- `INDEXBUILD` returns wire error code 2 while work remains.
+- Restart and writes between slices preserve the library and CLI behavior.
+
+Verification command: `crystal spec spec/wire_index_build_spec.cr`.
+
+Evidence in this release:
+
+- The deterministic spec covers command responses, query gating, restart, and a write between slices.
+- The server demo shows a pending `INDEXBUILD` response before the final ready status.
+
 ### release-0.16 — complete
 
 Bounded exact and range index queries work over the local protocol.
@@ -156,20 +175,6 @@ Evidence in this release:
 - Full suite `crystal spec` passed with 218 examples on Windows.
 
 ## Planned
-
-### wire-index-build — planned
-
-User-visible outcome: remote operators can start and resume JSON index builds over the socket protocol.
-
-Bounded deliverable: `INDEXSTART`, `INDEXSTATUS`, and `INDEXBUILD` wire commands with the same gating rules as the library.
-
-Acceptance criteria:
-
-- Each command prints one JSON status line or an `ERR` response.
-- `INDEXBUILD` returns a non-zero wire error code while work remains.
-- Restart and concurrent-write behavior match the CLI and library paths.
-
-Verification command: `crystal spec spec/wire_index_build_spec.cr`.
 
 ### level-compaction-cli — planned
 
